@@ -128,6 +128,16 @@ audio{width:100%;height:38px;margin:2px 0 12px;filter:invert(.88) hue-rotate(160
 .seg .txt:focus{background:var(--panel-2);outline:2px solid var(--flow-deep)}
 .hideSpk .seg{grid-template-columns:70px 1fr}
 .hideSpk .seg .spk{display:none}
+.seg.suspect{grid-template-columns:70px 92px 1fr auto}
+.hideSpk .seg.suspect{grid-template-columns:70px 1fr auto}
+.seg.suspect .txt{color:var(--dim);text-decoration:underline wavy var(--amber) 1px;text-underline-offset:3px}
+.seg .flag{font-family:var(--mono);font-size:10.5px;font-weight:700;letter-spacing:.03em;text-transform:uppercase;
+  border:1px solid var(--amber);color:var(--amber);background:none;border-radius:20px;padding:2px 8px;white-space:nowrap;align-self:center}
+.seg .flag:hover{background:var(--amber);color:var(--ink)}
+.suspectBar{display:none}
+.suspectBar.on{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin:0 0 10px;padding:10px 12px;
+  border:1px solid var(--amber);border-radius:8px;background:var(--panel)}
+.suspectMsg{flex:1 1 260px;font-size:13px;color:var(--text);line-height:1.45}
 
 /* ---------- modals ---------- */
 dialog{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:22px;max-width:520px;width:calc(100vw - 40px)}
@@ -261,6 +271,30 @@ const MAX_CHUNK_SEC = 720;        // 12 min of 16 kHz mono 16-bit WAV ≈ 23 MB 
 const OVERLAP_SEC = 8;
 const FREE_TIER_HOURS = 8;
 
+/*
+ * Hallucination thresholds for a single segment.
+ *
+ * Whisper decodes in 30 s windows and emits *something* for each one. Given a
+ * window with no speech it has no acoustic evidence to work from, and the most
+ * probable continuation is whatever is already in its context — which is the
+ * vocabulary hint, since that is sent as the `prompt`. The result is a plausible
+ * project name landing on a timestamp during silence, once per window, spelled a
+ * little differently each time.
+ *
+ * These are the limits OpenAI's own implementation uses to decide a decode has
+ * failed (`no_speech_threshold`, `logprob_threshold`, `compression_ratio_threshold`
+ * in transcribe.py) and the same ones Stow Android uses for its whole-recording
+ * warning. Here they are applied per segment, because in a long recording only
+ * the silent stretches are affected and the rest of the transcript is fine.
+ *
+ * Flagged segments are kept and marked, never dropped: the thresholds are a
+ * starting point, and one tuned for a noisy job site would be wrong for a quiet
+ * office. Silently deleting text would trade a visible failure for an invisible one.
+ */
+const NO_SPEECH_LIMIT = 0.6;          // above this the window was mostly silence or noise
+const LOGPROB_LIMIT = -1.0;           // below this the decode was low-confidence
+const COMPRESSION_RATIO_LIMIT = 2.4;  // above this the output is looping/repetitive
+
 /* ---------------- settings ---------------- */
 const defaults = { apiKey:'', model:'whisper-large-v3', chunkMin:10, language:'', jargon:'', showTs:true };
 function readJSON(key){ try { return JSON.parse(localStorage.getItem(key) || '{}') || {}; } catch (e) { return {}; } }
@@ -368,6 +402,30 @@ function planChunks(totalSec){
   return chunks;
 }
 
+/*
+ * Why this segment looks like a hallucination, or '' if it looks real.
+ *
+ * Reads the decoding statistics `verbose_json` already returns — they were being
+ * requested and discarded. Checked worst-symptom-first so the label names the
+ * strongest signal. Absent fields (a plain-JSON fallback, or a model that omits
+ * them) mean no opinion rather than a guess.
+ */
+function suspectReason(s){
+  const num = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+  const comp = num(s.compression_ratio), noSpeech = num(s.no_speech_prob), lp = num(s.avg_logprob);
+  if (comp !== null && comp > COMPRESSION_RATIO_LIMIT) return 'repetitive';
+  if (noSpeech !== null && noSpeech > NO_SPEECH_LIMIT) return 'silence';
+  if (lp !== null && lp < LOGPROB_LIMIT) return 'low confidence';
+  return '';
+}
+
+/** Human-readable tooltip for the flag chip. */
+function suspectTitle(why){
+  if (why === 'repetitive') return 'Whisper looped here — repetitive output, often invented';
+  if (why === 'silence') return 'Whisper heard mostly silence or noise here — this line is probably invented';
+  return 'Whisper had low confidence here — check this line against the audio';
+}
+
 async function groqTranscribe(blob, signal, onWait){
   for (let attempt = 0; attempt < 9; attempt++){
     const fd = new FormData();
@@ -437,7 +495,10 @@ async function processJob(job){
         const text = (s.text || '').trim();
         if (!text) continue;
         if (i > 0 && mid < coveredUntil - 0.25) continue;  // duplicate from overlap
-        segments.push({ start: absStart, end: absEnd, text, spk: -1 });
+        const seg = { start: absStart, end: absEnd, text, spk: -1 };
+        const why = suspectReason(s);
+        if (why) seg.suspect = why;
+        segments.push(seg);
         coveredUntil = Math.max(coveredUntil, absEnd);
       }
       job.progress.pct = Math.round(((i + 1) / chunks.length) * 100);
@@ -573,6 +634,8 @@ async function openEditor(id){
   tbtn('Delete', async () => { if (!confirm('Delete this recording and transcript?')) return;
     await jobDel(job.id); jobs = jobs.filter(x => x.id !== job.id); closeEditor(); renderQueue(); }, 'warn');
   ed.appendChild(tools);
+  ed.appendChild(el('div', 'suspectBar'));
+  renderSuspectBar(job);
 
   const list = el('div', 'segs');
   job.transcript.segments.forEach((s, i) => {
@@ -589,11 +652,64 @@ async function openEditor(id){
     const txt = el('div', 'txt', s.text); try { txt.contentEditable = 'plaintext-only'; } catch (e) { txt.contentEditable = 'true'; }
     txt.addEventListener('input', () => scheduleSave(job));
     row.appendChild(txt);
+    if (s.suspect){
+      row.classList.add('suspect');
+      const flag = el('button', 'flag', s.suspect);
+      flag.title = suspectTitle(s.suspect) + ' — click to clear the flag and keep the text';
+      // Clearing the flag keeps the line: sometimes the decoder is simply unsure
+      // about speech that really happened.
+      flag.onclick = () => { delete s.suspect; row.classList.remove('suspect'); flag.remove();
+        scheduleSave(job); renderSuspectBar(job); };
+      row.appendChild(flag);
+    }
     list.appendChild(row);
   });
   ed.appendChild(list);
   window.scrollTo(0, 0);
 }
+/*
+ * Summarises the flagged lines and offers to remove them in one go.
+ *
+ * Deliberately an offer rather than an automatic deletion. A long recording with
+ * genuine pauses collects these by the dozen and picking them off one at a time
+ * is miserable, but the thresholds are generic and the audio is the only real
+ * authority — so nothing goes until asked.
+ */
+function renderSuspectBar(job){
+  const bar = $('#editor .suspectBar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const flagged = job.transcript.segments.filter(s => s.suspect);
+  bar.classList.toggle('on', flagged.length > 0);
+  if (!flagged.length) return;
+
+  const n = flagged.length;
+  bar.appendChild(el('span', 'suspectMsg',
+    n + (n === 1 ? ' line looks' : ' lines look') + ' invented — Whisper decoded them from silence or noise. ' +
+    'Play the timestamp to check before removing.'));
+
+  const rm = el('button', 'iconbtn warn', 'Remove ' + n + ' flagged');
+  rm.onclick = async () => {
+    if (!confirm('Remove ' + n + ' flagged ' + (n === 1 ? 'line' : 'lines') + ' from this transcript?\n\n' +
+        'The audio is untouched — you can re-run the job to get them back.')) return;
+    flushEdits(job);
+    job.transcript.segments = job.transcript.segments.filter(s => !s.suspect);
+    await jobPut(job);
+    openEditor(job.id);
+    toast('Removed ' + n + ' flagged ' + (n === 1 ? 'line' : 'lines'));
+  };
+  bar.appendChild(rm);
+
+  const keep = el('button', 'iconbtn', 'Keep all');
+  keep.onclick = async () => {
+    flushEdits(job);
+    job.transcript.segments.forEach(s => { delete s.suspect; });
+    await jobPut(job);
+    openEditor(job.id);
+  };
+  bar.appendChild(keep);
+}
+
 function setSpkChip(chip, job, s){
   const name = s.spk >= 0 ? (job.transcript.speakers[s.spk] || 'S' + (s.spk + 1)) : '—';
   chip.textContent = name; chip.classList.toggle('set', s.spk >= 0);
@@ -630,7 +746,9 @@ function buildExport(job){
     if (!s.text) continue;
     const brk = !g || s.spk !== g.spk || s.start - g.end > 3 || g.text.join(' ').length > 700;
     if (brk){ push(); g = { spk: s.spk, start: s.start, end: s.end, text: [] }; }
-    g.text.push(s.text); g.end = s.end;
+    // A line you never cleared leaves with a mark on it. Exported text outlives the
+    // editor, and unmarked it would read as something that was actually said.
+    g.text.push(s.suspect ? '[?] ' + s.text : s.text); g.end = s.end;
   }
   push();
   return job.name + '\n' + '='.repeat(Math.min(60, job.name.length)) + '\n\n' + out.join('\n\n') + '\n';

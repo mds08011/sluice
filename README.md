@@ -17,6 +17,7 @@ Drop a folder's worth of recordings into the channel, walk away, and come back t
 - **Automatic handling of long recordings**, re-encoding and splitting oversized files so uploads stay under Groq's limit, then stitching the results back together (see [Long Recordings](#long-recordings-30-minutes-and-up))
 - **Rate-limit aware.** A 429 produces a visible countdown and an automatic resume rather than a failed job
 - **Daily usage tracker** against the Groq free tier's ~8 h/day audio reference
+- **Flags invented lines.** Whisper writes something for every 30-second window, including the empty ones — so silence produces confident, plausible text. Sluice reads the decoding statistics it already gets back and marks those lines instead of passing them off as speech (see [Invented lines](#invented-lines-in-silence))
 - **Transcript editor** with per-segment editable text, click-a-timestamp-to-seek audio playback, and manual speaker labelling with global rename
 - Export to `.txt` with optional timestamps and speaker grouping, copy to clipboard, or download the original audio back out
 
@@ -57,7 +58,41 @@ Every line is editable in place. Click a timestamp to jump the audio there, and 
 | **Model** | `whisper-large-v3` is the most accurate and the default. `whisper-large-v3-turbo` is faster and cheaper against your rate limit, at some cost in accuracy. |
 | **Chunk length** | How long each uploaded piece of a long recording is (5–12 minutes, default 10). Lower this if you hit a `413`. |
 | **Language** | Leave blank to auto-detect, or give a code like `en` to skip detection and avoid the occasional wrong-language transcript. |
-| **Jargon / vocabulary hint** | Free text passed to Whisper as a prompt. Project names, acronyms, and technical terms spelled correctly here tend to come back spelled correctly in the transcript. |
+| **Jargon / vocabulary hint** | Free text passed to Whisper as a prompt. Project names, acronyms, and technical terms spelled correctly here tend to come back spelled correctly in the transcript. Read [Invented lines](#invented-lines-in-silence) before leaning on it. |
+
+## Invented lines in silence
+
+Whisper decodes in 30-second windows and produces text for every one of them, including windows with no speech in them. Given silence it has no acoustic evidence to work from, so it falls back on the most probable continuation of its context — and the **vocabulary hint is its context**, because that is what the `prompt` parameter is.
+
+The result is a project name from your own dictionary, landing on a real timestamp, once per 30-second window, spelled a little differently each time:
+
+```
+18:22   Eel Toro
+18:52   Eel Toro
+19:22   Eltoro
+19:52   Eel Taro
+20:22   Eel Toro
+```
+
+Exactly 30 seconds apart, because that is the window length. The wandering spelling is the giveaway: a decoder sampling from a biased prior rather than transcribing a word anybody said.
+
+**Clearing the vocabulary hint does not fix this.** It only changes what gets invented — you trade your project names for the boilerplate that dominates Whisper's training data (`Thank you.`, `Thanks for watching!`, subtitle credits). The hint is still worth using; it genuinely fixes the spelling of terms that get misheard. But it turns an obvious hallucination into a plausible one, which is why the flagging below exists.
+
+### What Sluice does about it
+
+Every segment comes back with the statistics Whisper's own implementation uses to decide a decode has failed. Sluice checks each one, worst symptom first:
+
+| Signal | Limit | Flag |
+|---|---|---|
+| `compression_ratio` | above 2.4 | `repetitive` |
+| `no_speech_prob` | above 0.6 | `silence` |
+| `avg_logprob` | below −1.0 | `low confidence` |
+
+Flagged lines stay in the transcript, greyed with an amber underline and a tag you can click to clear. A banner at the top of the editor counts them and offers **Remove N flagged** in one action, or **Keep all** to clear every flag at once.
+
+**Nothing is deleted automatically.** The thresholds are generic — one tuned for a noisy job site would be wrong for a quiet office — and the audio is the only real authority, so the timestamp beside each flagged line jumps the player there for you to check. Anything still flagged when you export is prefixed `[?]` in the `.txt`, since exported text outlives the editor and would otherwise read as something that was actually said.
+
+If a flagged line is real speech the model was simply unsure about, clear the flag and it exports clean.
 
 ## Long Recordings (30 minutes and up)
 
@@ -96,6 +131,8 @@ This makes the file easy to keep alongside the recordings it processes: a copy o
 
 **"Could not decode this file in the browser"** — The file uses a codec your browser can't decode. This is most common with obscure `.wma`, DRM-protected recordings, and some phone-recorder `.amr` files. Convert to `m4a` or `wav` first (ffmpeg: `ffmpeg -i input.amr output.m4a`). Note that Sluice decodes with the *browser's* codec support, not Groq's, so a file Groq would accept can still fail locally.
 
+**The transcript repeats a project name during silence** — Whisper invented it from an empty 30-second window, seeded by your vocabulary hint. Those lines are flagged in the editor; use **Remove N flagged** to clear them. See [Invented lines](#invented-lines-in-silence) for why deleting the vocabulary hint isn't the fix.
+
 **"This browser blocked local storage (IndexedDB)"** — Private/incognito windows and strict privacy settings disable IndexedDB. Use a normal window. Sluice requires it to queue files at all.
 
 **The queue vanished / jobs came back as "Interrupted"** — Browsers evict site storage under disk pressure. Sluice requests persistent storage on load, but the browser may decline. Long-term, export transcripts you care about rather than treating the queue as an archive.
@@ -122,6 +159,7 @@ Releases are tagged `vN.N` and published from GitHub Actions, with `index.html` 
 | --- | --- |
 | **Stack** | One HTML file. Vanilla JS, inline CSS, no dependencies, no build |
 | **Transcription** | Groq `whisper-large-v3` / `whisper-large-v3-turbo`, `verbose_json`, `temperature=0` |
+| **Hallucination check** | Per-segment `no_speech_prob` / `avg_logprob` / `compression_ratio` against Whisper's own decode-failure thresholds; flagged, never auto-deleted |
 | **Audio pipeline** | Web Audio `decodeAudioData` → `OfflineAudioContext` resample to mono 16 kHz → pure-JS 16-bit PCM WAV encoder |
 | **Chunking** | Configurable 5–12 min, 8 s overlap, absolute-timestamp stitching with overlap dedup |
 | **Persistence** | IndexedDB (`sluice` → `jobs`, `audio`) for the queue; `localStorage` for settings and the daily usage counter |
