@@ -57,6 +57,8 @@ header.app{display:flex;align-items:center;gap:14px;padding:18px 0 10px;flex-wra
 .iconbtn:hover{border-color:var(--flow-deep)}
 .iconbtn svg{width:16px;height:16px}
 .iconbtn.warn{color:var(--amber)}
+.iconbtn.danger{color:var(--err)}
+.iconbtn:disabled{opacity:.45;cursor:default;border-color:var(--line)}
 
 /* ---------- drop zone ---------- */
 #drop{
@@ -74,7 +76,7 @@ header.app{display:flex;align-items:center;gap:14px;padding:18px 0 10px;flex-wra
 #queueHead h2{font-family:var(--display);font-size:13px;font-weight:600;letter-spacing:.18em;text-transform:uppercase;color:var(--dim);margin:0}
 #queueHead .count{font-family:var(--mono);font-size:12px;color:var(--dim)}
 .job{
-  display:grid;grid-template-columns:5px 1fr auto;gap:0 14px;align-items:center;
+  display:grid;grid-template-columns:5px 18px 1fr auto;gap:0 10px;align-items:center;
   background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);
   margin-bottom:10px;overflow:hidden;
 }
@@ -83,7 +85,11 @@ header.app{display:flex;align-items:center;gap:14px;padding:18px 0 10px;flex-wra
 .job.processing .rail{background:var(--amber)}
 .job.done .rail{background:var(--ok)}
 .job.error .rail{background:var(--err)}
-.job .mid{padding:12px 0 12px 8px;min-width:0}
+.job .mid{padding:12px 0;min-width:0}
+/* The tick box's label spans the row's height and spills into the gaps, so the target is finger-sized on a phone. */
+.job .pick{align-self:stretch;display:flex;align-items:center;justify-content:center;margin:0 -10px;padding:0 10px;cursor:pointer}
+.job .pick input{width:17px;height:17px;margin:0;accent-color:var(--flow);cursor:pointer}
+.job.picked{border-color:var(--flow-deep);background:var(--panel-2)}
 .job .name{font-weight:600;font-size:14.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .job.done .name{cursor:pointer}
 .job.done .name:hover{color:var(--flow)}
@@ -106,6 +112,12 @@ header.app{display:flex;align-items:center;gap:14px;padding:18px 0 10px;flex-wra
 @keyframes flow{to{background-position:-56px 0}}
 @media (prefers-reduced-motion: reduce){.bar i{animation:none;background:var(--flow)}}
 .empty{color:var(--dim);font-size:13.5px;padding:14px 4px}
+#bulk{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;margin:0 0 10px;font-size:13px;color:var(--dim)}
+#bulk[hidden]{display:none}
+#bulk label{display:inline-flex;align-items:center;gap:8px;cursor:pointer;padding:6px 0}
+#bulk input[type=checkbox]{width:17px;height:17px;margin:0;accent-color:var(--flow)}
+#bulk select{padding:6px 8px;font-size:13px}
+#bulk .iconbtn{margin-left:auto}
 
 /* ---------- editor ---------- */
 #editor{display:none}
@@ -194,6 +206,16 @@ footer{color:var(--dim);font-size:12px;margin-top:44px;border-top:1px solid var(
     </div>
 
     <div id="queueHead"><h2>Channel</h2><span class="count" id="count"></span></div>
+    <div id="bulk" hidden>
+      <label><input type="checkbox" id="pickAll"> Select all done</label>
+      <select id="pickOld" aria-label="Select done recordings older than">
+        <option value="">Select older than…</option>
+        <option value="1">1 day</option>
+        <option value="7">7 days</option>
+        <option value="30">30 days</option>
+      </select>
+      <button class="iconbtn danger" id="delPicked" type="button" disabled>Delete selected (0)</button>
+    </div>
     <div id="queue"></div>
 
     <footer>
@@ -354,6 +376,7 @@ let running = false;
 let paused = false;
 let currentAbort = null;
 let openJobId = null;
+let picked = new Set();   // ids of done jobs ticked for bulk delete
 
 /* ---------------- audio pipeline ---------------- */
 async function decodeToMono16k(blob, onStage){
@@ -563,10 +586,22 @@ function renderQueue(){
   q.innerHTML = '';
   const sorted = jobs.slice().sort((a, b) => a.createdAt - b.createdAt);
   $('#count').textContent = sorted.length ? sorted.filter(j => j.status !== 'done').length + ' waiting or running · ' + sorted.filter(j => j.status === 'done').length + ' done' : '';
+  renderBulk();
   if (!sorted.length){ q.appendChild(el('div', 'empty', 'Nothing in the channel yet. Drop your meeting recordings above and they will run one after another.')); return; }
   for (const j of sorted){
     const card = el('div', 'job ' + j.status);
     card.appendChild(el('div', 'rail'));
+    // Only finished jobs can be ticked, so a bulk delete can never reach one that is waiting or running.
+    const pick = el(j.status === 'done' ? 'label' : 'span', 'pick');
+    if (j.status === 'done'){
+      const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = picked.has(j.id);
+      cb.setAttribute('aria-label', 'Select “' + j.name + '”'); pick.title = 'Select for bulk delete';
+      card.classList.toggle('picked', cb.checked);
+      cb.onchange = () => { if (cb.checked) picked.add(j.id); else picked.delete(j.id);
+        card.classList.toggle('picked', cb.checked); renderBulk(); };
+      pick.appendChild(cb);
+    }
+    card.appendChild(pick);
     const mid = el('div', 'mid');
     const name = el('div', 'name', j.name);
     if (j.status === 'done'){ name.title = 'Open transcript'; name.onclick = () => openEditor(j.id); }
@@ -593,6 +628,55 @@ function renderQueue(){
     card.appendChild(acts);
     q.appendChild(card);
   }
+}
+
+/*
+ * Bulk delete for finished recordings. Each one goes through jobDel, exactly as the
+ * row's own trash button does, so audio and transcript leave together and nothing
+ * else is touched. "Older than" only ticks boxes: everything is deleted through the
+ * one button and its one confirm, so what goes is always on screen first.
+ */
+function doneJobs(){ return jobs.filter(j => j.status === 'done'); }
+function renderBulk(){
+  const done = doneJobs();
+  for (const id of picked) if (!done.some(j => j.id === id)) picked.delete(id);
+  $('#bulk').hidden = !done.length;
+  const all = $('#pickAll');
+  all.checked = done.length > 0 && picked.size === done.length;
+  all.indeterminate = picked.size > 0 && picked.size < done.length;
+  const del = $('#delPicked');
+  del.textContent = 'Delete selected (' + picked.size + ')';
+  del.disabled = !picked.size;
+}
+async function deletePicked(){
+  const ids = doneJobs().filter(j => picked.has(j.id)).map(j => j.id);
+  const n = ids.length;
+  if (!n) return;
+  const what = n === 1 ? '1 recording' : n + ' recordings';
+  if (!confirm('Delete ' + what + ' and ' + (n === 1 ? 'its' : 'their') + ' stored audio and transcript' + (n === 1 ? '' : 's') +
+      '?\n\nThis can\'t be undone.')) return;
+  let gone = 0;
+  try {
+    for (const id of ids){ await jobDel(id); jobs = jobs.filter(x => x.id !== id); picked.delete(id); gone++; }
+    toast('Deleted ' + what);
+  } catch (e) {
+    toast('Deleted ' + gone + ' of ' + n + '. The rest are still here: ' + (e && e.message || e));
+  }
+  renderQueue();
+}
+function wireBulk(){
+  $('#pickAll').onchange = e => { picked = new Set(e.target.checked ? doneJobs().map(j => j.id) : []); renderQueue(); };
+  $('#pickOld').onchange = e => {
+    const days = Number(e.target.value); e.target.value = '';
+    if (!days) return;
+    const cutoff = Date.now() - days * 86400000;
+    const old = doneJobs().filter(j => j.createdAt < cutoff);
+    picked = new Set(old.map(j => j.id));
+    renderQueue();
+    toast(old.length ? 'Selected ' + old.length + ' older than ' + days + (days === 1 ? ' day' : ' days')
+                     : 'Nothing done is older than ' + days + (days === 1 ? ' day' : ' days'));
+  };
+  $('#delPicked').onclick = deletePicked;
 }
 function guessExt(blob){ const t = blob.type || ''; if (t.includes('mp4') || t.includes('m4a') || t.includes('aac')) return '.m4a';
   if (t.includes('mpeg')) return '.mp3'; if (t.includes('wav')) return '.wav'; if (t.includes('ogg')) return '.ogg'; if (t.includes('webm')) return '.webm'; return '.audio'; }
@@ -843,7 +927,7 @@ window.addEventListener('beforeunload', e => {
   jobs = await jobsAll();
   for (const j of jobs){ if (j.status === 'processing'){ j.status = 'queued'; j.progress = { msg: 'Interrupted — will re-run' }; await jobPut(j); } }
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
-  renderUsage(); renderQueue(); wireDrop(); wireSettings(); wirePause(); updatePauseBtn();
+  renderUsage(); renderQueue(); wireDrop(); wireSettings(); wirePause(); wireBulk(); updatePauseBtn();
   pump();
 })();
 </script>

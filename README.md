@@ -43,6 +43,8 @@ Drag audio files onto the channel — or click to browse. Accepted formats are w
 
 Jobs run one after another. **Keep the tab open while the queue runs** — this is a browser app, so a closed tab means a paused queue. You can **Pause** between chunks, **Stop** a running job, and **Retry** anything that errored.
 
+To clear out finished jobs, tick them (or use **Select all done**, or **Select older than** 1, 7 or 30 days) and press **Delete selected**. One confirm covers the lot. Only finished jobs can be ticked, so nothing waiting or running is touched.
+
 ### 4. Edit and export
 
 When a job finishes, click its name to open the transcript.
