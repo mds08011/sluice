@@ -69,11 +69,11 @@ Whisper decodes in 30-second windows and produces text for every one of them, in
 The result is a project name from your own dictionary, landing on a real timestamp, once per 30-second window, spelled a little differently each time:
 
 ```
-18:22   Eel Toro
-18:52   Eel Toro
-19:22   Eltoro
-19:52   Eel Taro
-20:22   Eel Toro
+18:22   Kestrel Point
+18:52   Kestrel Point
+19:22   Kestrelpoint
+19:52   Kessel Point
+20:22   Kestrel Point
 ```
 
 Exactly 30 seconds apart, because that is the window length. The wandering spelling is the giveaway: a decoder sampling from a biased prior rather than transcribing a word anybody said.
